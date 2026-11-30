@@ -38,12 +38,12 @@ fn worker(shared: *Shared) !void { //TODO rewrite
     const out_bits: usize = types.Dtype.RECIPE.get(
         types.Scheme.RECIPE.get(shared.out_scheme).weight,
     ).bits; // single weight bits size
-
+    
     while (true) {
-        const layer_idx = shared.next.fetchAdd(1, .monotonic);
-        if (layer_idx >= shared.layers.len) return; // done
+        const atom= shared.next.fetchAdd(1, .monotonic);
+        if (atom >= shared.order.len) return;
+        const layer= shared.layers[shared.order[atom]]; //sorted idxs
 
-        const layer = shared.layers[layer_idx];
         const check_scheme = if (layer.scheme == shared.out_scheme) null else layer.scheme;
         try weight_reader.seekTo(layer.weight_offset);
         if (check_scheme != null) try scales_reader.seekTo(layer.scale_offset);
@@ -55,7 +55,7 @@ fn worker(shared: *Shared) !void { //TODO rewrite
             const weights = try weight_reader.interface.take(chunk_size);
 
             const scheme = check_scheme orelse {
-                std.mem.doNotOptimizeAway(weights);
+                std.mem.doNotOptimizeAway( .{weights, null}); //endpoint
                 continue;
             };
 
@@ -77,8 +77,7 @@ fn worker(shared: *Shared) !void { //TODO rewrite
                 .global_scale = layer.global_scale,
             }, out_w, out_s);
 
-            std.mem.doNotOptimizeAway(out_w); //endpoint
-            std.mem.doNotOptimizeAway(out_s); //endpoint
+            std.mem.doNotOptimizeAway(.{out_w, out_s}); //endpoint
         }
     }
 }
@@ -122,6 +121,7 @@ const Shared = struct {
     next: std.atomic.Value(usize) align(CACHE_LINE) = .init(0), // done/in-progress
     io: std.Io,
     layers: []const safetensors.Layer,
+    order: []const u32,
     in: std.Io.File,
     out_scheme: types.Scheme,
 };
@@ -143,16 +143,14 @@ pub fn main(init: std.process.Init) !void {
         defer in.close(init.io);
 
         //HEADER MAPING
-        const layers = try safetensors.parseJson(
-            in,
-            init.io,
-            arena.allocator(),
-        );
+        const layers = try safetensors.parseJson(in, init.io, arena.allocator());
+        const order = try safetensors.sort(arena.allocator(), layers);
 
         //THREADPOOL
         var shared: Shared = .{
             .io = init.io,
             .layers = layers,
+            .order = order,
             .in = in,
             .out_scheme = args.out_scheme,
         };
