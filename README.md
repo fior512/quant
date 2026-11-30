@@ -3,15 +3,15 @@ Quantization and dequantization for `.safetensors` in Zig (0.17)
 
 gpt-oss-20b (`openai/gpt-oss-20b`, 12.8 GiB, MXFP4 experts) on Ryzen 5 7600X:
 
-| out_scheme | 1t | 6t | 12t | file GB/s (6t) |
-|---|---|---|---|---|
-| nvfp4 | 6920 ms | 1450 ms | 1190 ms | 9.5 |
-| mxfp4 | 960 ms | 370 ms | 360 ms | 37.2 |
-| i4 | 4350 ms | 910 ms | 780 ms | 15.1 |
-| f8e4m3 | 3830 ms | 810 ms | 710 ms | 17.0 |
-| f16 | 1820 ms | 420 ms | 380 ms | 32.8 |
-| bf16 | 3450 ms | 710 ms | 640 ms | 19.4 |
-| f32 | 1480 ms | 360 ms | 400 ms | 38.2 |
+| out dtype | 1t | 6t | 12t | file GB/s (6t) |                                                 
+|---|---|---|---|---|                                                                           
+| nvfp4 | 6940 ms | 1200 ms | 1020 ms | 11.5 |                                                  
+| mxfp4 | 970 ms | 360 ms | 350 ms | 38.2 |                                                     
+| i4 | 4370 ms | 750 ms | 700 ms | 18.3 |                                                       
+| f8e4m3 | 3840 ms | 660 ms | 610 ms | 20.9 |                                                   
+| f16 | 1830 ms | 360 ms | 330 ms | 38.2 |                                                      
+| bf16 | 3460 ms | 630 ms | 550 ms | 21.8 |                                                     
+| f32 | 1500 ms | 320 ms | 340 ms | 43.0 | 
 
 File GB/s divides total shard size by wall time. For `mxfp4` output, MXFP4 experts pass through and BF16 tensors are quantized.
 
@@ -43,10 +43,11 @@ Recognized tensor layouts (`src/safetensors.zig`, `HEADERS`):
 ```text
 main
   parseJson                         single threaded
+  sort                              layer idx by weight count, Desc
   spawn N workers
 
 worker
-  incremental atomic counter as shared chunk idx
+  incremental atomic counter as shared idx into sorted layers
   out -> `doNotOptimizeAway()`
 
 quant block
@@ -83,73 +84,49 @@ hf download openai/gpt-oss-20b --include "model-*.safetensors" --local-dir model
 ```sh
 ./bench/target.sh
 ```
+**gpt-oss-20b walltime**
+| target | ISA | gpt f32 | gpt f16 | gpt bf16 | kernel nvfp4 to f32 ns/w |
+|---|---|---|---|---|---|
+| x86_64_v1 | SSE2 | 6380 ms | 101190 ms | 15740 ms | 0.3892 |
+| x86_64_v2 | SSE4.2 | 6470 ms | 101240 ms | 13520 ms | 0.3882 |
+| x86_64_v3 | AVX2+F16C | 2180 ms | 2680 ms | 5290 ms | 0.0815 |
+| x86_64_v4 | AVX-512 | 1880 ms | 2090 ms | 3880 ms | 0.0681 |
+| native | znver4 | 1480 ms | 1820 ms | 3470 ms | 0.0473 |
 
-| target | ISA | gpt f32 | gpt f16 | gpt bf16 | kernel nvfp4 to f32 ns/w | cyc/block (mca) |
-|---|---|---|---|---|---|---|
-| x86_64_v1 | SSE2 | 6380 ms | 101190 ms | 15740 ms | 0.3892 | 10.0 |
-| x86_64_v2 | SSE4.2 | 6470 ms | 101240 ms | 13520 ms | 0.3882 | 9.7 |
-| x86_64_v3 | AVX2+F16C | 2180 ms | 2680 ms | 5290 ms | 0.0815 | 5.3 |
-| x86_64_v4 | AVX-512 | 1880 ms | 2090 ms | 3880 ms | 0.0681 | 4.0 |
-| native | znver4 | 1480 ms | 1820 ms | 3470 ms | 0.0473 | 3.0 |
+gpt: min of 3 pinned 1t runs (10 s budget). Kernel: median of 3 x 10 s trials.
 
-Model times are the minimum of up to three runs with a 10 s budget per permutation. Kernel times are medians of three 10 s trials. `cyc/block` is `llvm-mca` block reciprocal throughput on `znver4`, for the executed 16-weight inner loop.
+```sh
+./bench/mca.sh          # summary, all pairs, all targets
+./bench/mca.sh --full   # one row per (pair, target)
+```
+**cycles per weights** (llvm-mca)
+| target | ISA | float+scaled | integer+scaled | float | native |
+|---|---|---|---|---|---|
+| x86_64_v1 | SSE2 | 3.590* | 6.084* | 2.567* | 1.673* |
+| x86_64_v2 | SSE4.2 | 2.904* | 3.053* | 2.087* | 1.682* |
+| x86_64_v3 | AVX2+F16C | 1.584* | 1.496 | 1.206 | 0.475 |
+| x86_64_v4 | AVX-512 | 1.164* | 1.053 | 0.910 | 0.367 |
+| native | znver4 | 0.938* | 0.619 | 0.876 | 0.377 |
+
+geomean per class (out `Dtype.Kind`, `+scaled` if out scale). `*`: libcall as 1 inst or trip count not parsed.
 
 ### Thread scaling
 
-```mermaid
-%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#2a78d6, #FF9900, #2ca02c, #d62728, #9467bd, #8c564b, #e377c2"}}}}%%
-xychart-beta
-    title "gpt-oss-20b, file GB/s vs threads"
-    x-axis "threads" ["1", "2", "3", "4", "6", "8", "12"]
-    y-axis "file GB/s" 0 --> 45
-    line [8.1, 15.5, 21.8, 28.1, 34.4, 34.4, 34.4]
-    line [7.6, 14.6, 20.5, 25.5, 32.0, 34.4, 37.2]
-    line [4.4, 8.6, 12.2, 15.6, 21.5, 23.3, 24.6]
-    line [4.1, 7.9, 11.4, 14.6, 19.1, 20.2, 21.8]
-    line [2.4, 4.6, 5.7, 8.3, 11.4, 12.5, 13.8]
-    line [1.1, 2.1, 3.1, 3.8, 5.3, 5.8, 6.2]
-    line [12.2, 23.3, 28.1, 29.9, 31.3, 32.0, 32.8]
-```
-- blue: f32
-- orange: f16
-- green: bf16
-- red: f8e4m3
-- purple: i4
-- brown: nvfp4
-- pink: mxfp4 (experts pass through)
+![gpt-oss-20b, file GB/s vs threads](bench/plots/scaling.svg)
+
+mxfp4: same as input scheme, experts pass through.
 
 ### In and Out type permutations
 
-`./bench/matrix.sh L1` runs three 200 ms trials per conversion. `./bench/matrix.sh --full L1` uses three 10 s trials with 2 s gaps. Diagonal zeros mark skipped conversions.
+`./bench/matrix.sh L1`: 3 x 1 s trials per conversion (~2.5 min). Diagonal: in == out, weights and scales copied.
 
-```mermaid
-%%{init: {"themeVariables": {"xyChart": {"plotColorPalette": "#2a78d6, #FF9900, #2ca02c, #d62728, #9467bd, #8c564b, #e377c2"}}}}%%
-xychart-beta
-    title "L1 median ns/w, in_scheme (line) -> out_scheme (x)"
-    x-axis "out_scheme" ["nvfp4", "mxfp4", "i4", "f8e4m3", "f16", "bf16", "f32"]
-    y-axis "ns/w" 0 --> 0.75
-    line [0.3594, 0.2558, 0.1909, 0.1570, 0.0632, 0.1519, 0.0493]
-    line [0.2904, 0.2509, 0.2628, 0.1548, 0.0590, 0.1522, 0.0441]
-    line [0.2723, 0.2131, 0.1772, 0.1450, 0.0581, 0.1389, 0.0455]
-    line [0.3378, 0.3104, 0.2326, 0.2593, 0.1409, 0.2595, 0.1059]
-    line [0.2538, 0.2293, 0.1678, 0.1248, 0.0475, 0.1164, 0.0289]
-    line [0.4536, 0.4420, 0.2939, 0.1827, 0.0953, 0.1716, 0.0660]
-    line [0.3945, 0.4044, 0.2330, 0.1226, 0.0442, 0.1129, 0.0402]
-```
-
-- blue: nvfp4
-- orange: mxfp4
-- green: i4
-- red: f8e4m3
-- purple: f16
-- brown: bf16
-- pink: f32
+![L1 median ns/w](bench/plots/matrix_L1.svg)
 
 
 **Scaling:**
 
 - Reading from userspace cap at 63 GB/s, reached with 3 threads. Then copies start competing for DRAM bus (not on gpt-oss because quantized weight freq is too high)
-- Each layer is one work item. A gpt-oss shard has 20 quantized ones. One 253 MiB tensor takes 85 ms on one thread, against 213 ms of ideal work per thread at 6 threads
+- Each layer is one work item, the program sort them *desc*. A gpt-oss shard has 20 quantized ones. One 253 MiB tensor takes 85 ms on one thread, against 213 ms of ideal work per thread at 6 threads
 - `_copy_to_iter` takes 16% of cycles at 1 thread
 
 Caveat: `out_buf` is reused, so output never reaches DRAM. A real f32 consumer writes 8 bytes per byte of quantized input, so it hits the write-bandwidth limit before compute does.
@@ -191,7 +168,6 @@ Sizes use the nvfp4 input and output footprint. llama.cpp quantization uses refe
 ## TODO
 
 - Work item = chunk, not layer
-- sort layers for latency tail
 - swap `vcvtps2ph`
 - more layouts
 - gpt-oss-120b (deferred load)

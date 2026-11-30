@@ -17,6 +17,13 @@ pub const Layer = struct {
     midpoint_offset: u64, // 0=RTN
     global_scale: f32,
     scheme: ?types.Scheme, // in_t
+                           
+
+    pub fn weightCount(layer: Layer) u64 {
+        var count: u64 = 1;
+        for (layer.shape) |dim| count *= dim;
+        return count;
+    }
 };
 
 const Header = struct { // json line
@@ -122,6 +129,21 @@ pub inline fn parseJson(in: std.Io.File, io: std.Io, arena: std.mem.Allocator) !
     return layers.items;
 }
 
+pub fn sort(arena: std.mem.Allocator, layers: []const Layer) ![]u32 {
+    // keeping large Layers first helps for tail latency
+    // otherwise we get most workers ending with no additional work
+    // and others with very long layers to proceed
+    std.debug.assert(layers.len <= std.math.maxInt(u32));
+    const order = try arena.alloc(u32, layers.len);
+    for (order, 0..) |*o, idx| o.* = @intCast(idx);
+    std.mem.sortUnstable(u32, order, layers, struct {
+        fn f(layer: []const Layer, a: u32, b: u32) bool {
+            return layer[a].weightCount() > layer[b].weightCount();
+        }
+    }.f);
+    return order;
+}
+
 fn toLayer(
     arena: std.mem.Allocator,
     tensors: *const Tensors,
@@ -184,7 +206,9 @@ fn toLayer(
             "{s}{s}",
             .{ prefix, midpoint_suffix },
         );
-        if (tensors.getIndex(midpoint_name) != null) return error.MidpointLayout; // I32 packed along rows not handled
+        if (tensors.getIndex(
+            midpoint_name,
+        ) != null) return error.MidpointLayout; // I32 packed along rows not handled
     }
     const midpoint_offset: u64 = 0; // 0=RTN
 
