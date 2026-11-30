@@ -5,13 +5,13 @@ gpt-oss-20b (`openai/gpt-oss-20b`, 12.8 GiB, MXFP4 experts) on Ryzen 5 7600X:
 
 | out dtype | 1t | 6t | 12t | file GB/s (6t) |                                                 
 |---|---|---|---|---|                                                                           
-| nvfp4 | 6940 ms | 1200 ms | 1020 ms | 11.5 |
-| mxfp4 | 970 ms | 360 ms | 350 ms | 38.2 |
-| i4 | 4370 ms | 750 ms | 700 ms | 18.3 |
-| f8e4m3 | 3840 ms | 660 ms | 610 ms | 20.9 |
-| f16 | 1830 ms | 360 ms | 330 ms | 38.2 |
-| bf16 | 3460 ms | 630 ms | 550 ms | 21.8 |
-| f32 | 1500 ms | 320 ms | 340 ms | 43.0 |
+| nvfp4 | 6950 ms | 1180 ms | 940 ms | 11.7 |
+| mxfp4 | 970 ms | 240 ms | 280 ms | 57.3 |
+| i4 | 4350 ms | 740 ms | 620 ms | 18.6 |
+| f8e4m3 | 3840 ms | 660 ms | 560 ms | 20.9 |
+| f16 | 1830 ms | 350 ms | 280 ms | 39.3 |
+| bf16 | 3450 ms | 620 ms | 520 ms | 22.2 |
+| f32 | 1480 ms | 300 ms | 330 ms | 45.9 |
 
 File GB/s divides total shard size by wall time. For `mxfp4` output, MXFP4 experts pass through and BF16 tensors are quantized.
 
@@ -42,8 +42,8 @@ Recognized tensor layouts (`src/safetensors.zig`, `HEADERS`):
 
 ```text
 main
-  parseJson                         single threaded
-  sort                              layer idx by weight count, Desc
+  parseJson                         single threaded, every safetensors shard
+  sort                              by weights per layer, Desc
   spawn N workers
 
 worker
@@ -87,11 +87,11 @@ hf download openai/gpt-oss-20b --include "model-*.safetensors" --local-dir model
 **gpt-oss-20b walltime**
 | target | ISA | gpt f32 | gpt f16 | gpt bf16 | kernel nvfp4 to f32 ns/w |
 |---|---|---|---|---|---|
-| x86_64_v1 | SSE2 | 6380 ms | 101190 ms | 15740 ms | 0.3892 |
-| x86_64_v2 | SSE4.2 | 6470 ms | 101240 ms | 13520 ms | 0.3882 |
-| x86_64_v3 | AVX2+F16C | 2180 ms | 2680 ms | 5290 ms | 0.0815 |
-| x86_64_v4 | AVX-512 | 1880 ms | 2090 ms | 3880 ms | 0.0681 |
-| native | znver4 | 1480 ms | 1820 ms | 3470 ms | 0.0473 |
+| x86_64_v1 | SSE2 | 6390 ms | 101190 ms | 15790 ms | 0.3963 |
+| x86_64_v2 | SSE4.2 | 6460 ms | 101220 ms | 13540 ms | 0.3925 |
+| x86_64_v3 | AVX2+F16C | 2180 ms | 2670 ms | 5260 ms | 0.0831 |
+| x86_64_v4 | AVX-512 | 1860 ms | 2090 ms | 3860 ms | 0.0688 |
+| native | znver4 | 1480 ms | 1820 ms | 3440 ms | 0.0479 |
 
 gpt: min of 3 pinned 1t runs (10 s budget). Kernel: median of 3 x 10 s trials.
 

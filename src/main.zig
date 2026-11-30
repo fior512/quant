@@ -27,14 +27,18 @@ const MAX_OUT_VALUE_SIZE = blk: {
 };
 const OUT_SIZE = CHUNK_SIZE * MAX_WEIGHTS_PER_BYTE * MAX_OUT_VALUE_SIZE;
 
+
+
+
 fn worker(shared: *Shared) !void { //TODO rewrite
     var in_w_buf: [CHUNK_SIZE]u8 align(CACHE_LINE) = undefined;
     var in_s_buf: [SCALES_SIZE]u8 align(CACHE_LINE) = undefined;
     var out_w_buf: [OUT_SIZE]u8 align(CACHE_LINE) = undefined;
     var out_s_buf: [SCALES_SIZE]u8 align(CACHE_LINE) = undefined;
 
-    var weight_reader = shared.in.reader(shared.io, &in_w_buf);
-    var scales_reader = shared.in.reader(shared.io, &in_s_buf);
+    var weight_reader: std.Io.File.Reader = undefined;
+    var scales_reader: std.Io.File.Reader = undefined;
+    var file_idx: u32 = std.math.maxInt(u32); // no file bound
     const out_bits: usize = types.Dtype.RECIPE.get(
         types.Scheme.RECIPE.get(shared.out_scheme).weight,
     ).bits; // single weight bits size
@@ -42,7 +46,15 @@ fn worker(shared: *Shared) !void { //TODO rewrite
     while (true) {
         const atom= shared.next.fetchAdd(1, .monotonic);
         if (atom >= shared.order.len) return;
-        const layer= shared.layers[shared.order[atom]]; //sorted idxs
+        const layer_idx = shared.order[atom]; // sorted idxs
+        const layer = shared.layers[layer_idx];
+
+        // READERs
+        if (shared.layer_file_idxs[layer_idx] != file_idx) {
+            file_idx = shared.layer_file_idxs[layer_idx];
+            weight_reader = shared.files[file_idx].reader(shared.io, &in_w_buf);
+            scales_reader = shared.files[file_idx].reader(shared.io, &in_s_buf);
+        }
 
         const check_scheme = if (layer.scheme == shared.out_scheme) null else layer.scheme;
         try weight_reader.seekTo(layer.weight_offset);
@@ -120,9 +132,10 @@ inline fn flags(gpa: std.mem.Allocator, args: std.process.Args.Iterator) !Args {
 const Shared = struct {
     next: std.atomic.Value(usize) align(CACHE_LINE) = .init(0), // done/in-progress
     io: std.Io,
-    layers: []const safetensors.Layer,
+    layers: []const safetensors.Layer, // all files
+    layer_file_idxs: []const u32, // `layers` idx -> `files` idx
     order: []const u32,
-    in: std.Io.File,
+    files: []const std.Io.File,
     out_scheme: types.Scheme,
 };
 
@@ -137,26 +150,37 @@ pub fn main(init: std.process.Init) !void {
     const threads: []std.Thread = try init.gpa.alloc(std.Thread, args.threads);
     defer init.gpa.free(threads);
 
-    for (args.path) |path| {
-        //FILE
-        const in = try std.Io.Dir.cwd().openFile(init.io, path, .{});
-        defer in.close(init.io);
-
-        //HEADER MAPING
-        const layers = try safetensors.parseJson(in, init.io, arena.allocator());
-        const order = try safetensors.sort(arena.allocator(), layers);
-
-        //THREADPOOL
-        var shared: Shared = .{
-            .io = init.io,
-            .layers = layers,
-            .order = order,
-            .in = in,
-            .out_scheme = args.out_scheme,
-        };
-        for (threads) |*thread| thread.* = try std.Thread.spawn(.{}, worker, .{&shared});
-        for (threads) |thread| thread.join();
+    // FILES
+    const files = try init.gpa.alloc(std.Io.File, args.path.len);
+    defer init.gpa.free(files);
+    var open_count: usize = 0;
+    defer for (files[0..open_count]) |file| file.close(init.io);
+    for (args.path, files) |path, *file| {
+        file.* = try std.Io.Dir.cwd().openFile(init.io, path, .{});
+        open_count += 1;
     }
+
+    // HEADER MAPPING
+    var layers: std.ArrayList(safetensors.Layer) = .empty;
+    var layer_file_idxs: std.ArrayList(u32) = .empty;
+    for (files, 0..) |file, file_idx| {
+        const file_layers = try safetensors.parseJson(file, init.io, arena.allocator());
+        try layers.appendSlice(arena.allocator(), file_layers);
+        try layer_file_idxs.appendNTimes(arena.allocator(), @intCast(file_idx), file_layers.len);
+    }
+    const order = try safetensors.sort(arena.allocator(), layers.items);
+
+    // THREADPOOL
+    var shared: Shared = .{
+        .io = init.io,
+        .layers = layers.items,
+        .layer_file_idxs = layer_file_idxs.items,
+        .order = order,
+        .files = files,
+        .out_scheme = args.out_scheme,
+    };
+    for (threads) |*thread| thread.* = try std.Thread.spawn(.{}, worker, .{&shared});
+    for (threads) |thread| thread.join();
 }
 
 // -------------------------------------------------------------------------------------
