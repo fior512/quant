@@ -5,13 +5,13 @@ gpt-oss-20b (`openai/gpt-oss-20b`, 12.8 GiB, MXFP4 experts) on Ryzen 5 7600X:
 
 | out dtype | 1t | 6t | 12t | file GB/s (6t) |                                                 
 |---|---|---|---|---|                                                                           
-| nvfp4 | 6940 ms | 1200 ms | 1020 ms | 11.5 |                                                  
-| mxfp4 | 970 ms | 360 ms | 350 ms | 38.2 |                                                     
-| i4 | 4370 ms | 750 ms | 700 ms | 18.3 |                                                       
-| f8e4m3 | 3840 ms | 660 ms | 610 ms | 20.9 |                                                   
-| f16 | 1830 ms | 360 ms | 330 ms | 38.2 |                                                      
-| bf16 | 3460 ms | 630 ms | 550 ms | 21.8 |                                                     
-| f32 | 1500 ms | 320 ms | 340 ms | 43.0 | 
+| nvfp4 | 6940 ms | 1200 ms | 1020 ms | 11.5 |
+| mxfp4 | 970 ms | 360 ms | 350 ms | 38.2 |
+| i4 | 4370 ms | 750 ms | 700 ms | 18.3 |
+| f8e4m3 | 3840 ms | 660 ms | 610 ms | 20.9 |
+| f16 | 1830 ms | 360 ms | 330 ms | 38.2 |
+| bf16 | 3460 ms | 630 ms | 550 ms | 21.8 |
+| f32 | 1500 ms | 320 ms | 340 ms | 43.0 |
 
 File GB/s divides total shard size by wall time. For `mxfp4` output, MXFP4 experts pass through and BF16 tensors are quantized.
 
