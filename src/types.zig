@@ -110,6 +110,11 @@ pub const Scheme = enum {
         RTN,    // sq
     };
 
+    pub const Step = enum {
+        skip,   // input_t == output_t
+        quant,
+    };
+
     pub const Recipe = struct {
         absmax: f32,
         block: u32,
@@ -141,6 +146,11 @@ pub const Scheme = enum {
             if (recipe.scale == null and recipe.weight == dtype) return scheme;
         }
         return null;
+    }
+
+    pub fn Plan(in_scheme: Scheme, out_scheme: Scheme) Step {
+        if (in_scheme == out_scheme) return .skip;
+        return .quant;
     }
 
     pub fn Block(scheme: Scheme) usize {

@@ -9,14 +9,90 @@ pub const Input = struct {
     global_scale: f32,
 };
 
+pub const CHUNK_SIZE = 0x40000; // 256KiB, max `Input.weights` size
 
-pub fn quant(
+const MAX_IN_WEIGHT_COUNT = blk: { // smallest in_t bits -> most weights per `Input`
+    var min_bits: usize = std.math.maxInt(usize);
+    for (std.enums.values(types.Scheme)) |in_scheme| {
+        min_bits = @min(
+            min_bits,
+            types.Dtype.RECIPE.get(types.Scheme.RECIPE.get(in_scheme).weight).bits,
+        );
+    }
+    break :blk CHUNK_SIZE * 8 / min_bits;
+};
+
+pub const OUT_WEIGHTS_SIZE = blk: { // max `Output.weights` size per `Input`
+    var size: usize = 0;
+    for (std.enums.values(
+        types.Scheme,
+    )) |out_scheme| size = @max(size, out_scheme.WeightsSize(MAX_IN_WEIGHT_COUNT));
+    break :blk size;
+};
+
+pub const OUT_SCALES_SIZE = blk: { // max `Output.scales` size per `Input`
+    var size: usize = 0;
+    for (std.enums.values(
+        types.Scheme,
+    )) |out_scheme| size = @max(size, out_scheme.ScalesBytes(MAX_IN_WEIGHT_COUNT));
+    break :blk size;
+};
+
+pub const Chunks = struct {
+    weights: []const u8,
+    scales: []const u8,
+    global_scale: f32,
+    in_scheme: types.Scheme,
+
+    pub fn Next(chunks: *Chunks) ?Input {
+        if (chunks.weights.len == 0) return null;
+
+        // slice chunk
+        const in_bits: usize = types.Dtype.RECIPE.get(
+            types.Scheme.RECIPE.get(chunks.in_scheme).weight,
+        ).bits;
+        const weights_size = @min(CHUNK_SIZE, chunks.weights.len);
+        const scales_size = chunks.in_scheme.ScalesBytes(weights_size * 8 / in_bits);
+        const in: Input = .{
+            .weights = chunks.weights[0..weights_size],
+            .scales = chunks.scales[0..scales_size],
+            .midpoint = &.{},
+            .global_scale = chunks.global_scale,
+        };
+        chunks.weights = chunks.weights[weights_size..];
+        chunks.scales = chunks.scales[scales_size..];
+        return in;
+    }
+};
+
+pub const Output = struct {
+    weights: []const u8,
+    scales: []const u8,
+};
+
+pub fn Quantization(
     in_scheme: types.Scheme,
     out_scheme: types.Scheme,
     in: Input,
-    out_w: []u8,
-    out_s: []u8,
-) void {
+    out_w_buf: []u8,
+    out_s_buf: []u8,
+) Output {
+    // OUT LAYOUT
+    const in_bits: usize = types.Dtype.RECIPE.get(types.Scheme.RECIPE.get(in_scheme).weight).bits;
+    const weight_count = in.weights.len * 8 / in_bits;
+    const out_bits: usize = types.Dtype.RECIPE.get(types.Scheme.RECIPE.get(out_scheme).weight).bits;
+    const out_w = out_w_buf[0 .. weight_count * out_bits / 8]; // floor: partial out byte dropped
+    const out_s = out_s_buf[0..out_scheme.ScalesBytes(weight_count)];
+
+    switch (in_scheme.Plan(out_scheme)) {
+        .skip => {
+            @memcpy(out_w, in.weights);
+            @memcpy(out_s, in.scales);
+            return .{ .weights = out_w, .scales = out_s };
+        },
+        .quant => {},
+    }
+
     const translation: types.Scheme.Translation = switch (in.midpoint.len) {
         0 => .RTN,
         else => .affine,
@@ -36,8 +112,8 @@ pub fn quant(
             },
         },
     }
+    return .{ .weights = out_w, .scales = out_s };
 }
-
 
 fn chunk(
     comptime in_scheme: types.Scheme,
@@ -48,9 +124,14 @@ fn chunk(
     out_s: []u8,
 ) void {
     const out_recipe = comptime types.Scheme.RECIPE.get(out_scheme);
-    const WEIGHTS_PER_BLOCK = comptime if (out_recipe.scale == null) in_scheme.Block() else @max(in_scheme.Block(), out_scheme.Block());
+    const WEIGHTS_PER_BLOCK = comptime if (out_recipe.scale == null) in_scheme.Block() else @max(
+        in_scheme.Block(),
+        out_scheme.Block(),
+    );
     const BLOCK_SIZE = comptime in_scheme.WeightsSize(WEIGHTS_PER_BLOCK);
-    const SCALES_PER_BLOCK = comptime if (out_recipe.scale == null) 1 else out_scheme.ScalesPerBlock(WEIGHTS_PER_BLOCK);
+    const SCALES_PER_BLOCK = comptime if (out_recipe.scale == null) 1 else out_scheme.ScalesPerBlock(
+        WEIGHTS_PER_BLOCK,
+    );
     const BLOCKS_PER_BATCH = if (out_recipe.scale != null)
         @min(8, @max(1, 16 / SCALES_PER_BLOCK))
     else
@@ -81,7 +162,6 @@ fn chunk(
     }
 }
 
-
 fn batch(
     comptime in_scheme: types.Scheme,
     comptime out_scheme: types.Scheme,
@@ -99,7 +179,10 @@ fn batch(
     const out_recipe = comptime types.Scheme.RECIPE.get(out_scheme);
     const weight_t = comptime types.Dtype.RECIPE.get(in_recipe.weight);
     const out_t = comptime types.Dtype.RECIPE.get(out_recipe.weight);
-    const WEIGHTS_PER_BLOCK = comptime if (out_recipe.scale == null) in_scheme.Block() else @max(in_scheme.Block(), out_scheme.Block());
+    const WEIGHTS_PER_BLOCK = comptime if (out_recipe.scale == null) in_scheme.Block() else @max(
+        in_scheme.Block(),
+        out_scheme.Block(),
+    );
     const Lanes = @Vector(WEIGHTS_PER_BLOCK, f32);
     const block_size = comptime in_scheme.WeightsSize(WEIGHTS_PER_BLOCK);
     const out_block_size = comptime out_scheme.WeightsSize(WEIGHTS_PER_BLOCK);
@@ -129,12 +212,23 @@ fn batch(
     }
 
     // SCALE (f32 -> out scales)
-    const SCALES_PER_BLOCK = comptime if (out_recipe.scale == null) 1 else out_scheme.ScalesPerBlock(WEIGHTS_PER_BLOCK);
+    const SCALES_PER_BLOCK = comptime if (out_recipe.scale == null) 1 else out_scheme.ScalesPerBlock(
+        WEIGHTS_PER_BLOCK,
+    );
     const OUT_BLOCK = comptime if (out_recipe.scale == null) WEIGHTS_PER_BLOCK else out_scheme.Block();
     const inv_scales: [BLOCKS_PER_BATCH][SCALES_PER_BLOCK]f32 = if (out_recipe.scale == null)
         @splat(@splat(1.0))
     else
-        @bitCast(scaleOut(out_scheme, WEIGHTS_PER_BLOCK, BLOCKS_PER_BATCH, &weights, out_s, first_block_idx));
+        @bitCast(
+            scaleOut(
+                out_scheme,
+                WEIGHTS_PER_BLOCK,
+                BLOCKS_PER_BATCH,
+                &weights,
+                out_s,
+                first_block_idx,
+            ),
+        );
 
     // ENCODE (f32 -> out_scheme)
     for (weights, inv_scales, 0..) |weight, block_scales, batch_block_idx| {
@@ -152,7 +246,6 @@ fn batch(
         );
     }
 }
-
 
 fn scaleIn(
     comptime in_scheme: types.Scheme,
@@ -241,4 +334,84 @@ fn scaleOut(
     const decoded = kernels.decode(scale_recipe, SCALE_COUNT, encoded);
     const zero: Scales = @splat(0);
     return @select(f32, decoded == zero, zero, @as(Scales, @splat(1.0)) / decoded);
+}
+
+// -------------------------------------------------------------------------------------
+// TESTS
+
+test "quant: nvfp4" {
+    const weights: [16]u8 = @bitCast(
+        @as([2][8]u8, @splat(.{ 0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE })),
+    );
+    const scales = [_]u8{ 0x38, 0x30 }; // e4m3: 1.0, 0.5
+    const in: Input = .{
+        .weights = &weights,
+        .scales = &scales,
+        .midpoint = &.{},
+        .global_scale = 2.0,
+    };
+
+    const want = [32]f32{
+        0, 1, 2, 3, 4, 6, 8, 12, -0.0, -1, -2, -3, -4, -6, -8, -12, // e2m1 * 1.0 * 2.0
+        0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6, // e2m1 * 0.5 * 2.0
+    };
+
+    var out_f32: [32]f32 = undefined;
+    _ = Quantization(.nvfp4, .f32, in, @ptrCast(&out_f32), &.{});
+    for (want, out_f32) |w, got| try std.testing.expectEqual(
+        @as(u32, @bitCast(w)),
+        @as(u32, @bitCast(got)),
+    ); // bits: -0.0 != 0.0
+
+    var out_f16: [32]f16 = undefined;
+    _ = Quantization(.nvfp4, .f16, in, @ptrCast(&out_f16), &.{});
+    for (want, out_f16) |w, got| try std.testing.expectEqual(
+        @as(u16, @bitCast(@as(f16, @floatCast(w)))),
+        @as(u16, @bitCast(got)),
+    );
+
+    var out_bf16: [32]u16 = undefined;
+    _ = Quantization(.nvfp4, .bf16, in, @ptrCast(&out_bf16), &.{});
+    for (want, out_bf16) |w, got| try std.testing.expectEqual(
+        @as(u16, @truncate(@as(u32, @bitCast(w)) >> 16)),
+        got,
+    ); // exact values: bf16 == high u16
+}
+
+test "quant: mxfp4" {
+    const weights: [32]u8 = @bitCast(
+        @as([4][8]u8, @splat(.{ 0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE })),
+    );
+    const scales = [_]u8{ 0x80, 0x7F }; // e8m0: 2^1, 2^0
+    const in: Input = .{
+        .weights = &weights,
+        .scales = &scales,
+        .midpoint = &.{},
+        .global_scale = 1.0,
+    };
+
+    const x2 = [16]f32{ 0, 1, 2, 3, 4, 6, 8, 12, -0.0, -1, -2, -3, -4, -6, -8, -12 };
+    const x1 = [16]f32{ 0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6 };
+    const want = x2 ++ x2 ++ x1 ++ x1;
+
+    var out_f32: [64]f32 = undefined;
+    _ = Quantization(.mxfp4, .f32, in, @ptrCast(&out_f32), &.{});
+    for (want, out_f32) |w, got| try std.testing.expectEqual(
+        @as(u32, @bitCast(w)),
+        @as(u32, @bitCast(got)),
+    );
+
+    var out_f16: [64]f16 = undefined;
+    _ = Quantization(.mxfp4, .f16, in, @ptrCast(&out_f16), &.{});
+    for (want, out_f16) |w, got| try std.testing.expectEqual(
+        @as(u16, @bitCast(@as(f16, @floatCast(w)))),
+        @as(u16, @bitCast(got)),
+    );
+
+    var out_bf16: [64]u16 = undefined;
+    _ = Quantization(.mxfp4, .bf16, in, @ptrCast(&out_bf16), &.{});
+    for (want, out_bf16) |w, got| try std.testing.expectEqual(
+        @as(u16, @truncate(@as(u32, @bitCast(w)) >> 16)),
+        got,
+    );
 }

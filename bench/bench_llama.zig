@@ -75,14 +75,14 @@ const LlamaMxfp4Kernel = struct {
 };
 
 pub fn main(init: std.process.Init) !void {
-    const args = harness.parseArgs(init.minimal.args.iterate());
+    const args = try harness.parseArgs(init.minimal.args.iterate());
     switch (args.out_scheme) {
         .f32 => {},
         else => @panic("Args: llama.cpp output is f32 only"),
     }
     switch (args.scheme) {
-        .nvfp4 => try harness.run(LlamaNvfp4Kernel, "llama.cpp", args.size_filter),
-        .mxfp4 => try harness.run(LlamaMxfp4Kernel, "llama.cpp", args.size_filter),
+        .nvfp4 => try harness.run(LlamaNvfp4Kernel, "llama.cpp", args.size_filter, args.timing, .exact),
+        .mxfp4 => try harness.run(LlamaMxfp4Kernel, "llama.cpp", args.size_filter, args.timing, .exact),
         else => @panic("Args: llama.cpp scheme is nvfp4|mxfp4 only"),
     }
 }
