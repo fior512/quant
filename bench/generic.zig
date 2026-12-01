@@ -1,5 +1,5 @@
 const std = @import("std");
-const dequant = @import("dequant");
+const quant = @import("quant");
 
 pub const Size = struct {
     label: []const u8,
@@ -13,9 +13,9 @@ pub const SIZES = [_]Size{ // working set = in + out; shown for nvfp4 -> f32 (0.
     .{ .label = "DRAM", .weight_count = 1 << 26 }, //    36 MiB in + 256 MiB out = 292 MiB
 };
 
-// src types, re-exported through `dequant` -> bench and src cannot drift
-pub const Scheme = dequant.types.Scheme;
-pub const Dtype = dequant.types.Dtype;
+// re-export `quant` types
+pub const Scheme = quant.types.Scheme;
+pub const Dtype = quant.types.Dtype;
 
 pub const ScaleRange = struct {
     min: u32,
@@ -29,10 +29,27 @@ pub const SCALE_RANGE = std.EnumArray(Dtype, ScaleRange).initDefault(.{ .min = 0
 });
 
 pub const TRIAL_COUNT: u32 = 3;
-pub const TRIAL_MIN_NS: u64 = 20 * NS_PER_S;
-pub const TRIAL_SLEEP_NS: u64 = 10 * NS_PER_S;
-pub const TSC_CALIBRATION_NS: u64 = 500 * NS_PER_MS;
-pub const BATCH_WEIGHT_COUNT: usize = 1 << 26; // weights per inner batch, between two `tscEnd`
+
+pub const Timing = enum {
+    full,
+    batch,
+    medium,
+    quick,
+
+    pub const Recipe = struct {
+        trial_min_ns: u64,
+        trial_sleep_ns: u64,
+        tsc_calibration_ns: u64,
+        batch_weight_count: usize,
+    };
+
+    pub const RECIPE = std.EnumArray(Timing, Recipe).init(.{
+        .full  = .{ .trial_min_ns = 10 * NS_PER_S,   .trial_sleep_ns = 10 * NS_PER_S, .tsc_calibration_ns = 500 * NS_PER_MS, .batch_weight_count = 1 << 26 },
+        .batch = .{ .trial_min_ns = 10 * NS_PER_S,   .trial_sleep_ns = 2 * NS_PER_S,  .tsc_calibration_ns = 500 * NS_PER_MS, .batch_weight_count = 1 << 26 },
+        .medium = .{ .trial_min_ns = 1 * NS_PER_S,   .trial_sleep_ns = 0,             .tsc_calibration_ns = 200 * NS_PER_MS, .batch_weight_count = 1 << 24 },
+        .quick = .{ .trial_min_ns = 200 * NS_PER_MS, .trial_sleep_ns = 0,             .tsc_calibration_ns = 50 * NS_PER_MS,  .batch_weight_count = 1 << 22 },
+    });
+};
 
 pub const PIN_CPU: u32 = 2;
 pub const SEED: u64 = 0xdec0de;

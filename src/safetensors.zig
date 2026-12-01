@@ -62,6 +62,27 @@ const HEADERS = [_]Header{ // format to parse
     },
 };
 
+pub const Model = struct { // all files fused
+    layers: []const Layer,
+    layer_file_idxs: []const u32, // layer idx -> file idx
+    order: []const u32, // layer idxs, sort()
+};
+
+pub fn Parser(maps: []const []const u8, arena: std.mem.Allocator) !Model {
+    var layers: std.ArrayList(Layer) = .empty;
+    var layer_file_idxs: std.ArrayList(u32) = .empty;
+    for (maps, 0..) |map, file_idx| {
+        const file_layers = try parseJson(map, arena);
+        try layers.appendSlice(arena, file_layers);
+        try layer_file_idxs.appendNTimes(arena, @intCast(file_idx), file_layers.len);
+    }
+    return .{
+        .layers = layers.items,
+        .layer_file_idxs = layer_file_idxs.items,
+        .order = try sort(arena, layers.items),
+    };
+}
+
 const Tensor = struct {
     dtype: []const u8 = "",
     shape: []const u64 = &.{},
@@ -69,23 +90,27 @@ const Tensor = struct {
 };
 const Tensors = std.StringArrayHashMapUnmanaged(Tensor);
 
-pub inline fn parseJson(in: std.Io.File, io: std.Io, arena: std.mem.Allocator) ![]Layer {
-    var buf: [4096]u8 = undefined;
-    var reader = in.reader(io, &buf);
-
+pub inline fn parseJson(map: []const u8, arena: std.mem.Allocator) ![]Layer {
     //HEADER fetch
-    const header_size = reader.interface.takeInt(u64, .little) catch return error.InvalidHeader;
+    if (map.len < 8) return error.InvalidHeader;
+    const header_size = std.mem.readInt(u64, map[0..8], .little);
+    if (header_size > map.len - 8) return error.InvalidHeader;
     const start = 8 + header_size; // u64 + header
-    const bytes = try arena.alloc(u8, header_size); // HEADER
-    try reader.interface.readSliceAll(bytes);
+    const bytes = map[8..][0..@intCast(header_size)]; // HEADER
 
     //JSON to name
     const tensors = &(try std.json.parseFromSliceLeaky(
         std.json.ArrayHashMap(Tensor),
         arena,
         bytes,
-        .{ .ignore_unknown_fields = true }, // skip optional metadata
+        .{ .ignore_unknown_fields = true, .allocate = .alloc_always }, // skip optional metadata; strings copied out of `map`
     )).map;
+
+    // validate offsets
+    for (tensors.values()) |tensor| {
+        const offsets = tensor.data_offsets;
+        if (offsets[1] < offsets[0] or offsets[1] > map.len - start) return error.InvalidHeader;
+    }
 
     // PARSE
     var layers: std.ArrayList(Layer) = try .initCapacity(arena, tensors.count());
@@ -98,7 +123,7 @@ pub inline fn parseJson(in: std.Io.File, io: std.Io, arena: std.mem.Allocator) !
             arena,
             tensors,
             isParsed,
-            &reader,
+            map,
             start,
             name,
             weight,
@@ -148,7 +173,7 @@ fn toLayer(
     arena: std.mem.Allocator,
     tensors: *const Tensors,
     isParsed: []bool,
-    reader: *std.Io.File.Reader,
+    map: []const u8,
     start: u64,
     name: []const u8,
     weight: Tensor,
@@ -193,8 +218,9 @@ fn toLayer(
     };
     var global_scale: f32 = 1.0; // no scale
     if (global_idx) |idx| {
-        try reader.seekTo(start + tensors.values()[idx].data_offsets[0]);
-        global_scale = @bitCast(try reader.interface.takeInt(u32, .little));
+        const global_offset = start + tensors.values()[idx].data_offsets[0];
+        if (global_offset > map.len - 4) return error.InvalidHeader;
+        global_scale = @bitCast(std.mem.readInt(u32, map[@intCast(global_offset)..][0..4], .little));
         if (header.is_inverse and !isScalar) global_scale = 1.0 / global_scale; // turn back on
         isParsed[idx] = true;
     }
@@ -234,4 +260,49 @@ fn toLayer(
         .global_scale = global_scale,
         .scheme = scheme,
     };
+}
+
+// -------------------------------------------------------------------------------------
+// TESTS
+
+test "safetensors: parseJson" {
+    const json =
+        \\{"__metadata__":{"format":"pt"},
+        \\"fc.weight":{"dtype":"U8","shape":[2,8],"data_offsets":[0,16]},
+        \\"fc.weight_scale":{"dtype":"F8_E4M3","shape":[2,1],"data_offsets":[16,18]},
+        \\"fc.weight_scale_2":{"dtype":"F32","shape":[],"data_offsets":[18,22]},
+        \\"fc.bias":{"dtype":"F32","shape":[2],"data_offsets":[22,30]}}
+    ;
+    const data = @as([16]u8, @splat(0x7A)) // fc.weight
+        ++ [_]u8{ 0x38, 0x30 } // fc.weight_scale
+        ++ [_]u8{ 0x00, 0x00, 0x00, 0x40 } // fc.weight_scale_2 = 2.0
+        ++ @as([8]u8, @splat(0)); // fc.bias
+    const size: [8]u8 = @bitCast(std.mem.nativeToLittle(u64, json.len));
+    const map = &size ++ json ++ &data;
+
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const layers = try parseJson(map, arena.allocator());
+    const start = 8 + json.len;
+
+    try std.testing.expectEqual(
+        2,
+        layers.len,
+    ); // scale + global scale are merged in, __metadata__ skipped
+
+    const fc = layers[0];
+    try std.testing.expectEqualStrings("fc.weight", fc.name);
+    try std.testing.expectEqual(.nvfp4, fc.scheme.?);
+    try std.testing.expectEqualSlices(u64, &.{ 2, 16 }, fc.shape); // 2 weights per packed byte
+    try std.testing.expectEqual(start + 0, fc.weight_offset);
+    try std.testing.expectEqual(16, fc.weight_size);
+    try std.testing.expectEqual(start + 16, fc.scale_offset);
+    try std.testing.expectEqual(2.0, fc.global_scale);
+
+    const bias = layers[1];
+    try std.testing.expectEqualStrings("fc.bias", bias.name);
+    try std.testing.expectEqual(.f32, bias.scheme.?);
+    try std.testing.expectEqualSlices(u64, &.{2}, bias.shape);
+    try std.testing.expectEqual(start + 22, bias.weight_offset);
+    try std.testing.expectEqual(8, bias.weight_size);
 }

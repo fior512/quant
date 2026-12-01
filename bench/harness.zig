@@ -23,13 +23,20 @@ pub const Args = struct {
     size_filter: ?[]const u8,
     scheme: generic.Scheme,
     out_scheme: generic.Scheme,
+    timing: generic.Timing,
 };
 
-pub fn parseArgs(args: std.process.Args.Iterator) Args { // {scheme} [out_scheme (default f32)] [size]
+pub fn parseArgs(args: std.process.Args.Iterator) !Args { // [--quick|--medium|--batch] {scheme} [out_scheme (default f32)] [size]
     var it = args;
     _ = it.skip();
-    const scheme_name = it.next() orelse @panic("Args: missing scheme (nvfp4|mxfp4|i4|f8e4m3|f16|bf16|f32)");
-    const scheme = std.meta.stringToEnum(generic.Scheme, scheme_name) orelse @panic("Args: unknown scheme");
+    const first_arg = it.next() orelse return error.MissingScheme;
+    const flag_timing: ?generic.Timing = if (std.mem.startsWith(u8, first_arg, "--"))
+        std.meta.stringToEnum(generic.Timing, first_arg[2..]) orelse return error.UnknownTiming
+    else
+        null;
+    const timing = flag_timing orelse .full;
+    const scheme_name = if (flag_timing == null) first_arg else it.next() orelse return error.MissingScheme;
+    const scheme = std.meta.stringToEnum(generic.Scheme, scheme_name) orelse return error.UnknownScheme;
 
     var out_scheme: generic.Scheme = .f32;
     var size_filter = it.next();
@@ -37,24 +44,27 @@ pub fn parseArgs(args: std.process.Args.Iterator) Args { // {scheme} [out_scheme
         out_scheme = out_name;
         size_filter = it.next();
     };
-    return .{ .size_filter = size_filter, .scheme = scheme, .out_scheme = out_scheme };
+    return .{ .size_filter = size_filter, .scheme = scheme, .out_scheme = out_scheme, .timing = if (timing == .full and size_filter == null) .batch else timing };
 }
 
-pub fn run(comptime Kernel: type, comptime name: []const u8, size_filter: ?[]const u8) !void { // harness module's main
+pub const VerifyMode = enum { exact, none };
+
+pub fn run(comptime Kernel: type, comptime name: []const u8, size_filter: ?[]const u8, timing: generic.Timing, comptime verify: VerifyMode) !void { // harness module's main
     // Pipeline: [generateLogical() -> Prepare() -> VERIFY -> runTrial() * TRIAL_COUNT -> SUMMARY] * SIZES
     const out_recipe = comptime generic.Scheme.RECIPE.get(Kernel.OUTPUT);
     const out_t = comptime generic.Dtype.RECIPE.get(out_recipe.weight);
+    const timing_recipe = generic.Timing.RECIPE.get(timing);
     pinCpu(generic.PIN_CPU);
-    const tsc_hz = calibrateTscHz();
-    std.debug.print("{s}: {t} -> {t}, cpu {d}, tsc {d:.4} GHz, trials {d} x >= {d} s, sleep {d} s\n", .{
+    const tsc_hz = calibrateTscHz(timing_recipe.tsc_calibration_ns);
+    std.debug.print("{s}: {t} -> {t}, cpu {d}, tsc {d:.4} GHz, trials {d} x >= {d} ms, sleep {d} ms\n", .{
         name,
         Kernel.SCHEME,
         Kernel.OUTPUT,
         generic.PIN_CPU,
         tsc_hz / 1e9,
         generic.TRIAL_COUNT,
-        generic.TRIAL_MIN_NS / generic.NS_PER_S,
-        generic.TRIAL_SLEEP_NS / generic.NS_PER_S,
+        timing_recipe.trial_min_ns / generic.NS_PER_MS,
+        timing_recipe.trial_sleep_ns / generic.NS_PER_MS,
     });
 
     var trial_done_count: u32 = 0;
@@ -72,46 +82,56 @@ pub fn run(comptime Kernel: type, comptime name: []const u8, size_filter: ?[]con
         else
             try allocator.alloc(u8, 0);
 
-        // VERIFY + pre fault `out`
+        // pre fault + VERIFY
         Kernel.Run(&kernel, out, out_s);
-        for (0..size.weight_count) |weight_idx| {
-            const want = reference.readCode(out_t, logical.expected, weight_idx);
-            const got = reference.readCode(out_t, out, weight_idx);
-            if (!reference.isCodeEqual(out_t, want, got)) std.debug.panic(
-                "{s} mismatch @{d}: got 0x{x} vs want 0x{x}",
-                .{ name, weight_idx, got, want },
-            );
-        }
-        if (out_recipe.scale) |c_scale_t| {
-            const scale_t = comptime generic.Dtype.RECIPE.get(c_scale_t);
-            const scale_count = size.weight_count / out_recipe.block;
-            for (0..scale_count) |scale_idx| {
-                const want = reference.readCode(scale_t, logical.expected_scales, scale_idx);
-                const got = reference.readCode(scale_t, out_s, scale_idx);
-                if (!reference.isCodeEqual(scale_t, want, got)) std.debug.panic(
-                    "{s} scale mismatch @{d}: got 0x{x} vs want 0x{x}",
-                    .{ name, scale_idx, got, want },
+        if (comptime verify == .exact) {
+            for (0..size.weight_count) |weight_idx| {
+                const want = reference.readCode(out_t, logical.expected, weight_idx);
+                const got = reference.readCode(out_t, out, weight_idx);
+                if (!reference.isCodeEqual(out_t, want, got)) std.debug.panic(
+                    "{s} mismatch @{d}: got 0x{x} vs want 0x{x}",
+                    .{ name, weight_idx, got, want },
                 );
             }
+            if (out_recipe.scale) |c_scale_t| {
+                const scale_t = comptime generic.Dtype.RECIPE.get(c_scale_t);
+                const scale_count = size.weight_count / out_recipe.block;
+                for (0..scale_count) |scale_idx| {
+                    const want = reference.readCode(scale_t, logical.expected_scales, scale_idx);
+                    const got = reference.readCode(scale_t, out_s, scale_idx);
+                    if (!reference.isCodeEqual(scale_t, want, got)) std.debug.panic(
+                        "{s} scale mismatch @{d}: got 0x{x} vs want 0x{x}",
+                        .{ name, scale_idx, got, want },
+                    );
+                }
+            }
         }
-        const out_hash = hashOutput(out_t, out, size.weight_count);
 
-        const batch_rep_count: u64 = @max(generic.BATCH_WEIGHT_COUNT / size.weight_count, 1);
-        std.debug.print(
-            "{s} {s} weights {d} batch_reps {d} out_hash {x:0>16}\n",
-            .{ name, size.label, size.weight_count, batch_rep_count, out_hash },
-        );
+        const batch_rep_count: u64 = @max(timing_recipe.batch_weight_count / size.weight_count, 1);
+        if (comptime verify == .exact) {
+            const out_hash = hashOutput(out_t, out, size.weight_count);
+            std.debug.print(
+                "{s} {s} weights {d} batch_reps {d} out_hash {x:0>16}\n",
+                .{ name, size.label, size.weight_count, batch_rep_count, out_hash },
+            );
+        } else {
+            std.debug.print(
+                "{s} {s} weights {d} batch_reps {d}\n",
+                .{ name, size.label, size.weight_count, batch_rep_count },
+            );
+        }
 
         // TRIALs
         var ns_per_weight: [generic.TRIAL_COUNT]f64 = undefined;
         for (&ns_per_weight, 0..) |*trial_ns_per_weight, trial_idx| {
-            if (trial_done_count > 0) sleep(generic.TRIAL_SLEEP_NS);
+            if (trial_done_count > 0 and timing_recipe.trial_sleep_ns > 0) sleep(timing_recipe.trial_sleep_ns);
             trial_done_count += 1;
 
-            const trial = runTrial(Kernel, &kernel, out, out_s, batch_rep_count, tsc_hz);
+            const trial = runTrial(Kernel, &kernel, out, out_s, batch_rep_count, tsc_hz, timing_recipe.trial_min_ns);
 
             // REPORT trial
             const weight_total: f64 = @floatFromInt(trial.rep_count * size.weight_count);
+            const out_size: f64 = @floatFromInt(trial.rep_count * (out.len + out_s.len));
             const ticks: f64 = @floatFromInt(trial.tsc_ticks);
             const tsc_ns = ticks / tsc_hz * 1e9;
             trial_ns_per_weight.* = tsc_ns / weight_total;
@@ -123,7 +143,7 @@ pub fn run(comptime Kernel: type, comptime name: []const u8, size_filter: ?[]con
                 ticks / weight_total,
                 trial_ns_per_weight.*,
                 weight_total / tsc_ns,
-                weight_total * @as(f64, @floatFromInt(out_t.bits)) / 8 / tsc_ns * 1e9 / (1 << 30),
+                out_size / tsc_ns * 1e9 / (1 << 30),
                 @as(f64, @floatFromInt(trial.wall_ns)) / 1e9,
             });
         }
@@ -147,9 +167,10 @@ fn runTrial(
     out_s: []u8,
     batch_rep_count: u64,
     tsc_hz: f64,
+    trial_min_ns: u64,
 ) Trial {
     const deadline_ticks: u64 = @intFromFloat(
-        @as(f64, @floatFromInt(generic.TRIAL_MIN_NS)) / 1e9 * tsc_hz,
+        @as(f64, @floatFromInt(trial_min_ns)) / 1e9 * tsc_hz,
     );
     var rep_count: u64 = 0;
 
@@ -273,10 +294,10 @@ fn hashOutput(comptime out_t: generic.Dtype.Recipe, out: []const u8, weight_coun
     return hasher.final();
 }
 
-fn calibrateTscHz() f64 {
+fn calibrateTscHz(duration_ns: u64) f64 {
     const wall_start = monotonicNs();
     const tsc_start = tscStart();
-    sleep(generic.TSC_CALIBRATION_NS);
+    sleep(duration_ns);
     const tsc_end = tscEnd();
     const wall_end = monotonicNs();
     return @as(

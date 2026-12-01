@@ -5,13 +5,13 @@ gpt-oss-20b (`openai/gpt-oss-20b`, 12.8 GiB, MXFP4 experts) on Ryzen 5 7600X:
 
 | out dtype | 1t | 6t | 12t | file GB/s (6t) |                                                 
 |---|---|---|---|---|                                                                           
-| nvfp4 | 6950 ms | 1180 ms | 940 ms | 11.7 |
-| mxfp4 | 970 ms | 240 ms | 280 ms | 57.3 |
-| i4 | 4350 ms | 740 ms | 620 ms | 18.6 |
-| f8e4m3 | 3840 ms | 660 ms | 560 ms | 20.9 |
-| f16 | 1830 ms | 350 ms | 280 ms | 39.3 |
-| bf16 | 3450 ms | 620 ms | 520 ms | 22.2 |
-| f32 | 1480 ms | 300 ms | 330 ms | 45.9 |
+| nvfp4 | 6490 ms | 1090 ms | 880 ms | 12.6 |
+| mxfp4 | 850 ms | 250 ms | 240 ms | 55.0 |
+| i4 | 3910 ms | 660 ms | 580 ms | 20.9 |
+| f8e4m3 | 3380 ms | 580 ms | 530 ms | 23.7 |
+| f16 | 1410 ms | 280 ms | 270 ms | 49.1 |
+| bf16 | 3120 ms | 560 ms | 520 ms | 24.6 |
+| f32 | 1140 ms | 240 ms | 320 ms | 57.3 |
 
 File GB/s divides total shard size by wall time. For `mxfp4` output, MXFP4 experts pass through and BF16 tensors are quantized.
 
@@ -87,11 +87,11 @@ hf download openai/gpt-oss-20b --include "model-*.safetensors" --local-dir model
 **gpt-oss-20b walltime**
 | target | ISA | gpt f32 | gpt f16 | gpt bf16 | kernel nvfp4 to f32 ns/w |
 |---|---|---|---|---|---|
-| x86_64_v1 | SSE2 | 6390 ms | 101190 ms | 15790 ms | 0.3963 |
-| x86_64_v2 | SSE4.2 | 6460 ms | 101220 ms | 13540 ms | 0.3925 |
-| x86_64_v3 | AVX2+F16C | 2180 ms | 2670 ms | 5260 ms | 0.0831 |
-| x86_64_v4 | AVX-512 | 1860 ms | 2090 ms | 3860 ms | 0.0688 |
-| native | znver4 | 1480 ms | 1820 ms | 3440 ms | 0.0479 |
+| x86_64_v1 | SSE2 | 6060 ms | 100590 ms | 15800 ms | 0.3946 |
+| x86_64_v2 | SSE4.2 | 6110 ms | 101380 ms | 13350 ms | 0.3861 |
+| x86_64_v3 | AVX2+F16C | 1870 ms | 2290 ms | 4940 ms | 0.0850 |
+| x86_64_v4 | AVX-512 | 1540 ms | 1690 ms | 3520 ms | 0.0691 |
+| native | znver4 | 1160 ms | 1430 ms | 3130 ms | 0.0494 |
 
 gpt: min of 3 pinned 1t runs (10 s budget). Kernel: median of 3 x 10 s trials.
 
@@ -167,9 +167,5 @@ Sizes use the nvfp4 input and output footprint. llama.cpp quantization uses refe
 
 ## TODO
 
-- Work item = chunk, not layer
-- swap `vcvtps2ph`
+- swap `vcvtps2ph` for `vcvtneps2bf16` with same generic kernels
 - more layouts
-- gpt-oss-120b (deferred load)
-- skip read if unquantized to avoid _copy_to_iter
-- tail is dropped
