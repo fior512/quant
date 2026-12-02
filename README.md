@@ -1,5 +1,4 @@
-
-Quantization and dequantization for `.safetensors` in Zig (0.17)
+Comptime-Specialized .safetensors Quantization in Zig (0.17).
 
 gpt-oss-20b (`openai/gpt-oss-20b`, 12.8 GiB, MXFP4 experts) on Ryzen 5 7600X:
 
