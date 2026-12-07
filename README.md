@@ -134,6 +134,8 @@ Caveat: `out_buf` is reused, so output never reaches DRAM. A real f32 consumer w
 
 1 thread, kernels only (no file read, parse or orchestration). Median ns/weight.
 
+> llama.cpp's mxfp4/nvfp4 quantize and dequantize are scalar C, left to compiler auto-vec (this project uses SIMD-hints, but still no intrinsics). llama.cpp only intrinsics path, `ggml_vec_dot_*_q8_0`, decodes inside a dot product against q8_0 activations and returns one f32 sum: no dequantized weights, no quantized output, so vec_dot isn't comparable; and this comparison must be taken with caution.
+> 
 #### Dequantization to f32
 
 | size | cache | llama.cpp nvfp4 | HEAD nvfp4 | ratio | llama.cpp mxfp4 | HEAD mxfp4 | ratio |
@@ -152,7 +154,7 @@ Caveat: `out_buf` is reused, so output never reaches DRAM. A real f32 consumer w
 | 18 MiB | L3 | 0.9024 | 0.4068 | 2.22x | 1.4238 | 0.3981 | 3.58x |
 | 292 MiB | DRAM | 0.9028 | 0.4084 | 2.21x | 1.4231 | 0.3985 | 3.57x |
 
-Sizes use the nvfp4 input and output footprint. llama.cpp quantization uses reference kernels; its harness validates a roundtrip without comparing output bit-for-bit against `quant`.
+
 
 ```sh
 ./bench/build.sh
